@@ -1,0 +1,205 @@
+name: Build A7M APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write project files
+        run: |
+          mkdir -p .
+          cat > settings.gradle <<'A7MEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          A7MEOF
+          mkdir -p app
+          cat > app/build.gradle <<'A7MEOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.a7m.location'
+            compileSdk 34
+            defaultConfig { applicationId 'com.a7m.location'; minSdk 29; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          A7MEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'A7MEOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="A7M" android:icon="@drawable/icon" android:supportsRtl="true"
+                android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".Main" android:exported="true" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Mock" android:exported="false"/>
+            </application>
+          </manifest>
+          A7MEOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'A7MEOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="24" android:viewportHeight="24">
+            <path android:fillColor="#0D1B36" android:pathData="M0,0h24v24h-24z"/>
+            <path android:fillColor="#2DD4BF" android:pathData="M12,4C8.7,4 6,6.7 6,10c0,4.500 6,10 6,10s6,-5.500 6,-10c0,-3.300 -2.700,-6 -6,-6zM12,12.500a2.500,2.500 0,1 1,0 -5a2.500,2.500 0,0 1,0 5z"/>
+          </vector>
+          A7MEOF
+          mkdir -p app/src/main/java/com/a7m/location
+          cat > app/src/main/java/com/a7m/location/Main.java <<'A7MEOF'
+          package com.a7m.location;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.webkit.*;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+
+          public class Main extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.getSettings().setUserAgentString(w.getSettings().getUserAgentString() + " A7M/1.0");
+              w.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) { return true; }
+              });
+              w.setWebChromeClient(new WebChromeClient());
+              w.addJavascriptInterface(this, "app");
+              try (InputStream in = getAssets().open("index.html")) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                w.loadDataWithBaseURL("https://a7m.app/", new String(out.toByteArray(), StandardCharsets.UTF_8), "text/html", "utf-8", null);
+              } catch (IOException e) { throw new RuntimeException(e); }
+              setContentView(w);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+
+            @JavascriptInterface public String start(double lat, double lon) {
+              try { Mock.check(this); } catch (SecurityException e) { return "no"; }
+              startForegroundService(new Intent(this, Mock.class).putExtra("lat", lat).putExtra("lon", lon));
+              return "ok";
+            }
+
+            @JavascriptInterface public void stop() { stopService(new Intent(this, Mock.class)); }
+
+            @JavascriptInterface public void developer() {
+              startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+            }
+          }
+          A7MEOF
+          mkdir -p app/src/main/java/com/a7m/location
+          cat > app/src/main/java/com/a7m/location/Mock.java <<'A7MEOF'
+          package com.a7m.location;
+
+          import android.app.*;
+          import android.content.*;
+          import android.location.*;
+          import android.os.*;
+
+          public class Mock extends Service {
+            static final String[] NAMES = {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
+            final Handler handler = new Handler(Looper.getMainLooper());
+            double lat, lon;
+
+            static void check(Context c) {
+              LocationManager m = c.getSystemService(LocationManager.class);
+              for (String n : NAMES) {
+                m.addTestProvider(n, false, false, false, false, true, true, true, 1, 1);
+                m.setTestProviderEnabled(n, true);
+              }
+            }
+
+            final Runnable tick = new Runnable() {
+              public void run() {
+                try {
+                  LocationManager m = getSystemService(LocationManager.class);
+                  for (String n : NAMES) {
+                    Location l = new Location(n);
+                    l.setLatitude(lat);
+                    l.setLongitude(lon);
+                    l.setAccuracy(5);
+                    l.setAltitude(0);
+                    l.setTime(System.currentTimeMillis());
+                    l.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
+                    m.setTestProviderLocation(n, l);
+                  }
+                  handler.postDelayed(this, 1000);
+                } catch (SecurityException | IllegalArgumentException e) { stopSelf(); }
+              }
+            };
+
+            @Override public int onStartCommand(Intent i, int flags, int id) {
+              if (i == null) { stopSelf(); return START_NOT_STICKY; }
+              lat = i.getDoubleExtra("lat", 0);
+              lon = i.getDoubleExtra("lon", 0);
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("a7m", "A7M", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "a7m").setSmallIcon(R.drawable.icon)
+                  .setContentTitle("A7M").setContentText("الموقع المحاكى يعمل").build());
+              handler.removeCallbacks(tick);
+              handler.post(tick);
+              return START_NOT_STICKY;
+            }
+
+            @Override public void onDestroy() {
+              handler.removeCallbacks(tick);
+              LocationManager m = getSystemService(LocationManager.class);
+              for (String n : NAMES) try { m.removeTestProvider(n); } catch (Exception ignored) {}
+            }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          A7MEOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/index.html <<'A7MEOF'
+          <!doctype html><html lang=ar dir=rtl><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+          <link rel=stylesheet href=https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css>
+          <script src=https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js></script>
+          <style>body{margin:0;font-family:sans-serif;background:#0b1628;color:#fff}#map{height:52vh}main{padding:10px}
+          input,select,button{width:100%;box-sizing:border-box;margin:4px 0;padding:11px;border-radius:10px;border:0;font:inherit}
+          button{background:#0d9488;color:#fff}.stop{background:#e11d48}.row{display:flex;gap:6px}.row .x{width:52px}.p{background:#1e3a5f;text-align:right}h3{color:#5eead4;margin:12px 0 4px}#out{color:#9fe8d8;margin:6px 0}</style>
+          <div id=map></div><main><input id=q placeholder="الصق إحداثيات أو رابط خرائط">
+          <div class=row><button onclick=go()>ابدأ</button><button class=stop onclick="app.stop();out.textContent='تم الإيقاف'">إيقاف</button></div>
+          <div id=out></div><button class=p onclick=app.developer()>فتح خيارات المطور</button>
+          <input id=name placeholder="اسم المكان"><select id=folder><option>البيت<option>العمل<option>السفر<option>المطاعم<option>أخرى</select>
+          <button onclick=save()>حفظ في المحفوظات</button><div id=list></div></main>
+          <script>
+          const map=L.map('map').setView([21.54,39.17],11);
+          L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+          let pin;
+          function set(a,b,move){q.value=a.toFixed(6)+', '+b.toFixed(6);if(pin)pin.remove();pin=L.circleMarker([a,b],{radius:10,color:'#e11d48'}).addTo(map);if(move)map.setView([a,b],15)}
+          map.on('click',e=>set(e.latlng.lat,e.latlng.wrap().lng));
+          function read(){const m=q.value.match(/(-?\d+\.\d+)[, ]+(-?\d+\.\d+)/);if(!m){out.textContent='لم أجد إحداثيات';return}return [+m[1],+m[2]]}
+          function go(){const c=read();if(!c)return;set(c[0],c[1],true);out.textContent=app.start(c[0],c[1])==='ok'?'يعمل. تأكد من تطبيق الخرائط.':'اختر A7M في خيارات المطور: تطبيق الموقع الوهمي'}
+          let favs=JSON.parse(localStorage.a7m||'[]');
+          function el(t,s,f){const e=document.createElement(t);e.textContent=s;if(f)e.onclick=f;return e}
+          function draw(){localStorage.a7m=JSON.stringify(favs);list.textContent='';
+          for(const o of folder.options){const g=favs.filter(p=>p.f===o.value);if(!g.length)continue;list.append(el('h3','📁 '+o.value));
+          for(const p of g){const d=el('div','');d.className='row';const n=el('button',p.n,()=>set(p.a,p.b,true));n.className='p';const x=el('button','✕',()=>{favs.splice(favs.indexOf(p),1);draw()});x.className='x stop';d.append(n,x);list.append(d)}}}
+          function save(){const c=read();if(c&&name.value){favs.push({n:name.value,f:folder.value,a:c[0],b:c[1]});draw()}}
+          draw()
+          </script>
+          A7MEOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A7M-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
